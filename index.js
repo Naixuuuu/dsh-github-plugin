@@ -148,6 +148,15 @@ function base64Of(value) {
 }
 
 /**
+ * Count the UTF-8 bytes of one text value.
+ * @param value - text to measure.
+ * @returns the byte length.
+ */
+function utf8Length(value) {
+  return typeof Buffer !== 'undefined' ? Buffer.byteLength(value, 'utf8') : new TextEncoder().encode(value).byteLength
+}
+
+/**
  * Encode a repository path one segment at a time.
  * @param path - slash-separated repository path.
  * @returns the encoded path.
@@ -205,14 +214,30 @@ export function apply(ctx, config) {
     }
     if (!response.ok) {
       const detail = typeof body?.message === 'string' ? body.message : raw.slice(0, 300)
+      const fields = Array.isArray(body?.errors)
+        ? body.errors
+          .map(entry => {
+            if (typeof entry?.message !== 'string' || entry.message === '') return ''
+            return typeof entry.field === 'string' && entry.field !== '' ? `${entry.field}: ${entry.message}` : entry.message
+          })
+          .filter(line => line !== '')
+        : []
+      const full = fields.length === 0 ? detail : `${detail} (${fields.join('; ')})`
+      const remaining = response.headers.get('x-ratelimit-remaining')
       const hint = response.status === 401
         ? ' The token is invalid or expired; link it again with github_login.'
         : response.status === 403
-          ? ' The token may lack the required scope or be rate limited.'
-          : ''
-      throw new Error(`GitHub ${call.method ?? 'GET'} ${call.path} returned ${response.status}: ${detail}${hint}`)
+          ? remaining === '0'
+            ? ' The API rate limit is exhausted; wait for it to reset.'
+            : ' The token may lack the scope this operation needs; deleting a repository needs `delete_repo` on a classic token.'
+          : response.status === 404
+            ? ' Check the owner and repository spelling, and that the token can see this repository; a private repository the token cannot access answers the same way.'
+            : ''
+      const failure = new Error(`GitHub ${call.method ?? 'GET'} ${call.path} returned ${response.status}: ${full}${hint}`)
+      failure.status = response.status
+      throw failure
     }
-    return { body, headers: response.headers }
+    return { body, headers: response.headers, status: response.status }
   }
 
   /**
@@ -249,21 +274,21 @@ export function apply(ctx, config) {
   async function requireToken() {
     const linked = await currentToken()
     if (linked === undefined) {
-      throw new Error('No GitHub token is linked. Call github_login with a personal access token first.')
+      throw new Error('No GitHub token is linked. Call github_login with a personal access token first; create one at https://github.com/settings/tokens with the `repo` scope.')
     }
     return linked
   }
 
   ctx.tools.register({
     name: 'github_login',
-    description: 'Link a GitHub account by validating a personal access token and storing it for this plugin. Run this before any other GitHub tool. The token needs repository access: `repo` for a classic token, or repository read and write permission for a fine-grained token.',
+    description: 'Link a GitHub account by validating a personal access token and storing it for this plugin. Run this before any other GitHub tool. Create the token at https://github.com/settings/tokens: `repo` for a classic token, or repository read and write permission for a fine-grained token.',
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
         token: {
           type: 'string',
-          description: 'GitHub personal access token. It is validated against the linked account and then stored as a credential record, not in configuration.',
+          description: 'GitHub personal access token. It is validated against the linked account and then stored as a credential record, not in configuration. It arrives in the conversation, so use the GITHUB_TOKEN environment variable instead when a token must not appear in the transcript.',
         },
       },
       required: ['token'],
@@ -329,8 +354,8 @@ export function apply(ctx, config) {
       render(args, value) {
         if (!value.connected) {
           return textOf(value.problem === undefined
-            ? 'No GitHub account is linked. Use github_login with a personal access token to link one.'
-            : `No GitHub account is linked right now: ${value.problem}`)
+            ? 'No GitHub account is linked. Use github_login with a personal access token to link one; create it at https://github.com/settings/tokens with the `repo` scope.'
+            : `The linked token (from ${value.source}) could not be verified: ${value.problem}`)
         }
         return textOf(`Linked as ${value.login} (token from ${value.source})${value.scopes === '' ? '' : `\nToken scopes: ${value.scopes}`}`)
       },
@@ -378,8 +403,8 @@ export function apply(ctx, config) {
       },
       render(args, value) {
         return textOf(value.removed
-          ? 'Unlinked the stored GitHub token.'
-          : 'No stored GitHub token was linked; nothing to unlink.')
+          ? 'Removed the stored GitHub token. Tools keep authenticating only while a token comes from plugin configuration or the GITHUB_TOKEN/GH_TOKEN environment variable.'
+          : 'No stored GitHub token was linked, so nothing was removed. A token from plugin configuration or the environment, if any, still applies.')
       },
     },
     async execute() {
@@ -400,7 +425,7 @@ export function apply(ctx, config) {
       additionalProperties: false,
       properties: {
         name: { type: 'string', description: 'Repository name, for example `dsh-github-plugin`.' },
-        owner: { type: 'string', description: 'Organization that owns the new repository. Omit to create it under the linked account.' },
+        owner: { type: 'string', description: 'Account or organization that owns the new repository. Omit to create it under the linked account.' },
         description: { type: 'string', description: 'Repository description shown on GitHub.' },
         homepage: { type: 'string', description: 'URL shown as the repository homepage.' },
         private: { type: 'boolean', description: 'Whether the repository is private. Defaults to true.' },
@@ -421,7 +446,7 @@ export function apply(ctx, config) {
       let path = '/user/repos'
       if (owner !== undefined) {
         const viewer = await request(token, { path: '/user', signal: exec.signal })
-        if (owner !== stringOf(viewer.body?.login)) {
+        if (owner.toLowerCase() !== stringOf(viewer.body?.login).toLowerCase()) {
           path = `/orgs/${encodeURIComponent(owner)}/repos`
         }
       }
@@ -457,17 +482,20 @@ export function apply(ctx, config) {
         type: 'object',
         additionalProperties: false,
         properties: {
-          count: { type: 'integer' },
+          returned: { type: 'integer' },
           page: { type: 'integer' },
           per_page: { type: 'integer' },
+          has_more: { type: 'boolean' },
+          source: { type: 'string' },
           repositories: { type: 'array', items: REPOSITORY_SCHEMA },
         },
-        required: ['count', 'page', 'per_page', 'repositories'],
+        required: ['returned', 'page', 'per_page', 'has_more', 'source', 'repositories'],
       },
       render(args, value) {
-        if (value.count === 0) return textOf(`No repositories on page ${value.page}.`)
+        if (value.returned === 0) return textOf(`No repositories returned on page ${value.page} from ${value.source}.`)
         const lines = value.repositories.map(repository => `- ${repository.full_name} (${repository.visibility}) ${repository.html_url}`)
-        return textOf(`${value.count} repositories (page ${value.page}, ${value.per_page} per page):\n${lines.join('\n')}`)
+        const more = value.has_more ? `, more on page ${value.page + 1}` : ', no more pages'
+        return textOf(`${value.returned} repositories from ${value.source} on page ${value.page}${more}:\n${lines.join('\n')}`)
       },
     },
     async execute(args, exec) {
@@ -476,25 +504,31 @@ export function apply(ctx, config) {
       const page = optionalInteger(args, 'page', 1, 1000000)
       const { token } = await requireToken()
       const search = `?per_page=${perPage}&page=${page}`
-      const candidates = owner === undefined
-        ? ['/user/repos']
-        : [`/orgs/${encodeURIComponent(owner)}/repos`, `/users/${encodeURIComponent(owner)}/repos`]
+      const attempts = owner === undefined
+        ? [{ path: '/user/repos', source: 'the linked account' }]
+        : [
+          { path: `/orgs/${encodeURIComponent(owner)}/repos`, source: `organization ${owner}` },
+          { path: `/users/${encodeURIComponent(owner)}/repos`, source: `user ${owner}` },
+        ]
       let listing
-      let failure
-      for (const candidate of candidates) {
+      let source = ''
+      for (const attempt of attempts) {
         try {
-          const response = await request(token, { path: `${candidate}${search}`, signal: exec.signal })
+          const response = await request(token, { path: `${attempt.path}${search}`, signal: exec.signal })
           listing = Array.isArray(response.body) ? response.body : []
+          source = attempt.source
           break
         } catch (error) {
-          failure = error
+          // A user account has no organization endpoint, so only that miss may fall through.
+          if (error?.status !== 404 || attempt === attempts[attempts.length - 1]) throw error
         }
       }
-      if (listing === undefined) throw failure
       return {
-        count: listing.length,
+        returned: listing.length,
         page,
         per_page: perPage,
+        has_more: listing.length === perPage,
+        source,
         repositories: listing.map(projectRepository),
       }
     },
@@ -536,9 +570,10 @@ export function apply(ctx, config) {
         repo: { type: 'string', description: 'Repository name without the owner prefix.' },
         description: { type: 'string', description: 'New description; an empty string clears it.' },
         homepage: { type: 'string', description: 'New homepage URL; an empty string clears it.' },
-        private: { type: 'boolean', description: 'Whether the repository becomes private.' },
+        private: { type: 'boolean', description: 'Whether the repository becomes private. Making an existing repository public also needs `confirm` with its exact `owner/repo`.' },
         archived: { type: 'boolean', description: 'Whether the repository becomes read-only.' },
         default_branch: { type: 'string', description: 'New default branch name; it must already exist.' },
+        confirm: { type: 'string', description: 'The exact `owner/repo` string. Required only when making a repository public.' },
       },
       required: ['owner', 'repo'],
     },
@@ -563,6 +598,10 @@ export function apply(ctx, config) {
       const defaultBranch = optionalString(args, 'default_branch')
       if (defaultBranch !== undefined) body.default_branch = defaultBranch
       if (Object.keys(body).length === 0) throw new Error('Pass at least one field to change')
+      const fullName = `${owner}/${repo}`
+      if (body.private === false && optionalString(args, 'confirm') !== fullName) {
+        throw new Error(`Making ${fullName} public requires confirm to be exactly "${fullName}"`)
+      }
       const { token } = await requireToken()
       const response = await request(token, {
         method: 'PATCH',
@@ -576,7 +615,7 @@ export function apply(ctx, config) {
 
   ctx.tools.register({
     name: 'github_repo_delete',
-    description: 'Permanently delete a repository and everything in it. This cannot be undone. Requires the token to administer the repository and an exact `owner/repo` confirmation.',
+    description: 'Permanently delete a repository and everything in it. This cannot be undone. Requires the token to administer the repository — `delete_repo` on a classic token — and an exact `owner/repo` confirmation.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -645,11 +684,14 @@ export function apply(ctx, config) {
           file_sha: { type: 'string' },
           commit_sha: { type: 'string' },
           branch: { type: 'string' },
+          created: { type: 'boolean' },
+          bytes: { type: 'integer' },
         },
-        required: ['path', 'html_url', 'file_sha', 'commit_sha', 'branch'],
+        required: ['path', 'html_url', 'file_sha', 'commit_sha', 'branch', 'created', 'bytes'],
       },
       render(args, value) {
-        return textOf(`Committed ${value.path}${value.branch === '' ? '' : ` on ${value.branch}`} (commit ${value.commit_sha.slice(0, 7)}).\n${value.html_url}`)
+        const where = value.branch === '' ? 'the default branch' : value.branch
+        return textOf(`${value.created ? 'Created' : 'Replaced'} ${value.path} (${value.bytes} bytes) on ${where} in commit ${value.commit_sha.slice(0, 7)}.\n${value.html_url}`)
       },
     },
     async execute(args, exec) {
@@ -659,7 +701,7 @@ export function apply(ctx, config) {
       if (path === '') throw new Error('`path` must name a file inside the repository')
       const content = typeof args?.content === 'string' ? args.content : undefined
       if (content === undefined) throw new Error('`content` is required and must be a string')
-      const message = optionalString(args, 'message') ?? `Update ${path}`
+      const message = optionalString(args, 'message') ?? `Add or update ${path}`
       const branch = optionalString(args, 'branch')
       const { token } = await requireToken()
       const body = { message, content: base64Of(content) }
@@ -676,6 +718,8 @@ export function apply(ctx, config) {
         file_sha: stringOf(response.body?.content?.sha),
         commit_sha: stringOf(response.body?.commit?.sha),
         branch: branch ?? '',
+        created: response.status === 201,
+        bytes: utf8Length(content),
       }
     },
   })

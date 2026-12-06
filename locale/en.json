@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "GitHub",
-    "description": "Links your GitHub account with a personal access token, then manages repositories from chat: create, list, inspect, update, and delete repositories, and commit files into them. Link with the github_login tool; the token is stored as a credential record, never in configuration. Deleting a repository also requires its exact owner/name as confirmation. Turning the plugin off removes the tools but keeps the stored token until you run github_logout.",
+    "description": "Links your GitHub account with a personal access token, then manages repositories from chat: create, list, inspect, update, and delete repositories, and commit files into them. Link with the github_login tool; the token is sent in that conversation and then stored as a credential record, never in configuration. Deleting a repository requires its exact owner/repo as confirmation, and making a private repository public requires the same. Turning the plugin off removes the tools but keeps the stored token until you run github_logout.",
     "detail": "docs/DETAIL.md"
   }
 }
