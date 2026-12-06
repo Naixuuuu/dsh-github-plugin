@@ -704,11 +704,26 @@ export function apply(ctx, config) {
       const message = optionalString(args, 'message') ?? `Add or update ${path}`
       const branch = optionalString(args, 'branch')
       const { token } = await requireToken()
+      const contentsPath = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${path}`
+      // GitHub refuses to replace an existing file unless the request carries that file's current blob sha.
+      let existingSha = ''
+      try {
+        const current = await request(token, {
+          path: branch === undefined ? contentsPath : `${contentsPath}?ref=${encodeURIComponent(branch)}`,
+          signal: exec.signal,
+        })
+        const entry = current.body
+        if (entry !== null && typeof entry === 'object' && !Array.isArray(entry)) existingSha = stringOf(entry.sha)
+      } catch (error) {
+        // A file that does not exist yet is the create case; anything else must surface.
+        if (error?.status !== 404) throw error
+      }
       const body = { message, content: base64Of(content) }
+      if (existingSha !== '') body.sha = existingSha
       if (branch !== undefined) body.branch = branch
       const response = await request(token, {
         method: 'PUT',
-        path: `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${path}`,
+        path: contentsPath,
         body,
         signal: exec.signal,
       })

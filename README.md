@@ -80,8 +80,9 @@ breaks the plugin's detail page, because a declared but missing document is an e
 - `github_repo_update` with `private: false` also requires `confirm` with `owner/repo`, so publishing a private
   repository is never a one-argument accident.
 - Turning the plugin off removes the tools; the credential record stays until you run `github_logout`.
-- `github_file_put` replaces the whole file. It does not merge with existing content, and it does not read the
-  current file first, so a stale overwrite is possible when someone else edits the same path concurrently.
+- `github_file_put` replaces the whole file. It looks up only the current blob SHA that the API requires in order to
+  replace a file, never the text, so it does not merge: a stale overwrite is still possible when someone else edits the
+  same path concurrently.
 - `github_repo_list` returns one page of at most 100 repositories and reports whether more pages exist.
 
 ## Layout
