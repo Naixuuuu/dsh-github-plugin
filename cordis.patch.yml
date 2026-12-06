@@ -1,0 +1,5 @@
+- insert:
+    - id: dsh-github
+      name: '@local/dsh-github'
+      config:
+        apiBaseUrl: 'https://api.github.com'
